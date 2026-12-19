@@ -2,36 +2,39 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { buildMatchGroups, collectBrands } from "../lib/match.js";
+import { rankMatchGroups } from "../lib/compare.js";
 import {
+  dedupeProducts,
   filterProductsByQuery,
   inferProductCategory,
+  rankProducts,
 } from "../lib/relevance.js";
 import {
-  deleteSavedList,
-  loadSavedLists,
-  persistSavedLists,
-  saveNamedList,
+  forgetRecentBasket,
+  loadRecentBaskets,
+  rememberRecentBasket,
   splitSearchTerms,
 } from "../lib/lists.js";
-import { formatUnitPrice } from "../lib/units.js";
 
 const PLATFORMS = [
   { id: "blinkit", label: "Blinkit", logo: "/logos/blinkit.png" },
   { id: "instamart", label: "Instamart", logo: "/logos/instamart.png" },
   { id: "zepto", label: "Zepto", logo: "/logos/zepto.png" },
   { id: "bigbasket", label: "BigBasket", logo: "/logos/bigbasket.png" },
-  { id: "minutes", label: "Minutes", logo: "/logos/minutes.png" },
+  { id: "minutes", label: "Flipkart Minutes", logo: "/logos/minutes.png" },
 ];
 
 const PLATFORM_IDS = PLATFORMS.map((p) => p.id);
+const PAGE_SIZE = 8;
 
 const LOC_KEY = "compari5.location";
 const LIST_KEY = "compari5.list";
 const HISTORY_KEY = "compari5.priceHistory";
 
 const SORT_OPTIONS = [
-  { id: "price_asc", label: "Price: low to high" },
-  { id: "price_desc", label: "Price: high to low" },
+  { id: "match", label: "Relevance" },
+  { id: "price_asc", label: "Pack price: low to high" },
+  { id: "price_desc", label: "Pack price: high to low" },
   { id: "save_desc", label: "Biggest MRP save" },
   { id: "name_asc", label: "Name A to Z" },
 ];
@@ -48,6 +51,10 @@ function formatTime(ts) {
   } catch {
     return "recently";
   }
+}
+
+function platformLabel(id) {
+  return PLATFORMS.find((p) => p.id === id)?.label || id;
 }
 
 function openProduct(url, name, platform) {
@@ -69,13 +76,13 @@ function openProduct(url, name, platform) {
 function friendlyPlatformError(message) {
   const msg = String(message || "");
   if (/RESIDENTIAL_PROXY_URL|residential proxy|not available on the live cloud/i.test(msg)) {
-    return msg.length > 200 ? `${msg.slice(0, 197)}...` : msg;
+    return "This store is unavailable on the live site right now. Try again locally.";
   }
   if (/impit|native bindings|Chrome TLS/i.test(msg)) {
-    return "Blinkit could not load on this server yet. Other stores should still work.";
+    return "Blinkit could not load on this server. Other stores should still work.";
   }
   if (/Blinkit blocked|auth_key failed/i.test(msg)) {
-    return "Blinkit blocked this server request. Try a residential proxy or run locally.";
+    return "Blinkit blocked this request. Try again in a moment.";
   }
   if (/not signed in|not connected|Sign in|session expired|MCP 401|phone OTP/i.test(msg)) {
     return msg;
@@ -87,7 +94,7 @@ function friendlyPlatformError(message) {
     return "BigBasket is blocking product search from this network right now.";
   }
   if (/Chrome is not installed|puppeteer-core is missing/i.test(msg)) {
-    return "Zepto guest search needs Chrome on this machine, or sign in via Zepto OTP.";
+    return "Zepto guest search needs Chrome on this machine, or sign in with Zepto OTP.";
   }
   if (msg.length > 160) return `${msg.slice(0, 157)}...`;
   return msg;
@@ -102,7 +109,7 @@ function saveAmount(prod) {
 
 function applySortFilter(products, sortBy, filters, query = "") {
   let list = Array.isArray(products) ? [...products] : [];
-  list = filterProductsByQuery(list, query);
+  list = dedupeProducts(filterProductsByQuery(list, query));
 
   if (filters.inStock) {
     list = list.filter(
@@ -121,6 +128,10 @@ function applySortFilter(products, sortBy, filters, query = "") {
     list = list.filter((p) =>
       wanted.has(String(p.brand || "").toLowerCase())
     );
+  }
+
+  if (sortBy === "match") {
+    return rankProducts(list, query);
   }
 
   list.sort((a, b) => {
@@ -148,36 +159,40 @@ function filterPlatformResults(results, sortBy, filters, query = "") {
   return out;
 }
 
-function insightFromFiltered(filtered) {
-  if (!filtered) return null;
-  const floors = [];
-  for (const p of PLATFORMS) {
-    const priced = (filtered[p.id]?.products || []).filter(
-      (x) => x.price != null
-    );
-    if (!priced.length) continue;
-    const floor = Math.min(...priced.map((x) => x.price));
-    floors.push({ id: p.id, label: p.label, floor });
+function storeDeliveryLabel(products) {
+  const counts = new Map();
+  for (const product of products || []) {
+    const raw = String(product?.eta || "").trim();
+    if (!raw) continue;
+    const label = raw.replace(/\bexpress\b/i, "Express");
+    counts.set(label, (counts.get(label) || 0) + 1);
   }
-  if (!floors.length) return null;
-  floors.sort((a, b) => a.floor - b.floor);
-  const best = floors[0];
-  const next = floors[1];
-  return {
-    best,
-    saves: next ? next.floor - best.floor : 0,
-  };
+  let best = "";
+  let bestCount = 0;
+  for (const [label, count] of counts) {
+    if (count > bestCount) {
+      best = label;
+      bestCount = count;
+    }
+  }
+  return best;
 }
 
-function ProductCard({ prod, platformId, globalCheapest, onAdd }) {
-  const isBest = prod.price === globalCheapest;
+function needsStoreSignIn(platformId, error) {
+  if (platformId !== "instamart" && platformId !== "zepto") return false;
+  return /not signed in|not connected|Sign in|session expired|MCP 401|phone OTP/i.test(
+    String(error || "")
+  );
+}
+
+function ProductCard({ prod, platformId, onAdd }) {
   const save = Math.round(saveAmount(prod));
-  const unit = formatUnitPrice(prod);
+  const store = platformLabel(platformId);
   return (
-    <article className={"product" + (isBest ? " product-best" : "")}>
+    <article className="product">
       {prod.image ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img src={prod.image} alt="" />
+        <img src={prod.image} alt={prod.name || ""} />
       ) : (
         <div className="product-ph" />
       )}
@@ -191,22 +206,24 @@ function ProductCard({ prod, platformId, globalCheapest, onAdd }) {
         </div>
         <div className="price-row">
           <div className="price-block">
-            <span className={"price" + (isBest ? " best" : "")}>
-              ₹{prod.price}
-            </span>
+            <span className="price">₹{prod.price}</span>
             {prod.mrp && prod.mrp > prod.price ? (
               <span className="mrp">₹{prod.mrp}</span>
             ) : null}
             {save > 0 ? <span className="save-inline">−₹{save}</span> : null}
-            {unit ? <span className="unit-inline">{unit}</span> : null}
           </div>
           <div className="links">
-            <button className="btn soft small" onClick={() => onAdd(prod)}>
+            <button
+              className="btn soft small"
+              onClick={() => onAdd(prod)}
+              aria-label={`Add ${prod.name}${prod.quantity ? ` ${prod.quantity}` : ""} from ${store} for ₹${prod.price}`}
+            >
               Add
             </button>
             <button
               className="btn ghost small"
               onClick={() => openProduct(prod.url, prod.name, platformId)}
+              aria-label={`View ${prod.name}${prod.quantity ? ` ${prod.quantity}` : ""} on ${store}`}
             >
               Open
             </button>
@@ -217,62 +234,86 @@ function ProductCard({ prod, platformId, globalCheapest, onAdd }) {
   );
 }
 
-function PlatformColumns({ filtered, globalCheapest, onAdd, loadingMap }) {
+function PlatformColumns({ filtered, onAdd, loadingMap }) {
+  const [shown, setShown] = useState({});
+
+  useEffect(() => {
+    setShown({});
+  }, [filtered]);
+
   return (
     <div className="platform-grid">
       {PLATFORMS.map((p) => {
         const block = filtered[p.id] || { products: [], error: null };
         const loading = loadingMap?.[p.id];
-        const priced = block.products.filter((x) => x.price != null);
-        const floor = priced.length
-          ? Math.min(...priced.map((x) => x.price))
-          : null;
-        const isCheapestCol =
-          floor != null && globalCheapest != null && floor === globalCheapest;
+        const limit = shown[p.id] || PAGE_SIZE;
+        const deliveryLabel = storeDeliveryLabel(block.products);
         return (
-          <div
-            className={
-              "platform" + (isCheapestCol ? " platform-cheapest" : "")
-            }
-            key={p.id}
-          >
+          <div className="platform" key={p.id}>
             <div className="platform-head">
               <span className="plat-title">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img className="plat-logo" src={p.logo} alt="" />
-                <span className="plat-name">
-                  {p.label}
-                  {isCheapestCol ? (
-                    <span className="platform-win-chip">Cheapest</span>
-                  ) : null}
-                </span>
+                <span className="plat-name">{p.label}</span>
               </span>
               {loading ? (
                 <span className="floor loading">...</span>
-              ) : floor != null ? (
-                <span className={"floor" + (isCheapestCol ? " best" : "")}>
-                  from ₹{floor}
-                </span>
+              ) : deliveryLabel ? (
+                <span className="floor">{deliveryLabel}</span>
               ) : null}
             </div>
-            {block.error && (
-              <p className="err">{friendlyPlatformError(block.error)}</p>
-            )}
-            {loading && !block.products.length && !block.error && (
-              <p className="empty">Fetching...</p>
-            )}
-            {!loading && !block.error && !block.products.length && (
-              <p className="empty">No products match these filters.</p>
-            )}
-            {block.products.slice(0, 8).map((prod) => (
-              <ProductCard
-                key={`${p.id}-${prod.id}`}
-                prod={prod}
-                platformId={p.id}
-                globalCheapest={globalCheapest}
-                onAdd={onAdd}
-              />
-            ))}
+            <div className="platform-status">
+              {block.error ? (
+                <p className="err">
+                  {friendlyPlatformError(block.error)}
+                  {needsStoreSignIn(p.id, block.error) ? (
+                    <>
+                      {" "}
+                      <a
+                        className="auth-link"
+                        href={
+                          p.id === "instamart"
+                            ? "/api/auth/swiggy"
+                            : "/api/auth/zepto"
+                        }
+                      >
+                        Sign in
+                      </a>
+                    </>
+                  ) : null}
+                </p>
+              ) : null}
+              {loading && !block.products.length && !block.error ? (
+                <p className="empty">Fetching prices...</p>
+              ) : null}
+              {!loading && !block.error && !block.products.length ? (
+                <p className="empty">No products match this search.</p>
+              ) : null}
+            </div>
+            <div className="product-stack">
+              {block.products.slice(0, limit).map((prod) => (
+                <ProductCard
+                  key={`${p.id}-${prod.id}`}
+                  prod={prod}
+                  platformId={p.id}
+                  onAdd={onAdd}
+                />
+              ))}
+            </div>
+            {block.products.length > limit ? (
+              <button
+                type="button"
+                className="btn ghost small show-more"
+                onClick={() =>
+                  setShown((prev) => ({
+                    ...prev,
+                    [p.id]: (prev[p.id] || PAGE_SIZE) + PAGE_SIZE,
+                  }))
+                }
+              >
+                Show more ({block.products.length - limit} left)
+              </button>
+            ) : null}
           </div>
         );
       })}
@@ -283,16 +324,16 @@ function PlatformColumns({ filtered, globalCheapest, onAdd, loadingMap }) {
 function MatchBoard({ groups, onAdd }) {
   if (!groups?.length) return null;
   return (
-    <details className="match-board">
+    <details className="match-board" open>
       <summary className="match-summary">
         <span className="match-summary-title">Same item, all stores</span>
         <span className="match-summary-sub">
-          {groups.length} match{groups.length === 1 ? "" : "es"} · name + pack
-          size
+          {groups.length} {groups.length === 1 ? "match" : "matches"} · same
+          name and pack size
         </span>
       </summary>
       <p className="match-hint">
-        Matched by name and pack size across platforms. Tap a price to add.
+        These rows compare the same pack across stores. Tap a price to add.
       </p>
       <div className="match-list">
         {groups.slice(0, 8).map((g) => (
@@ -323,7 +364,7 @@ function MatchBoard({ groups, onAdd }) {
                       type="button"
                       className="match-price-btn"
                       onClick={() => onAdd(prod)}
-                      title={`Add ${p.label}`}
+                      aria-label={`Add ${g.title} from ${p.label} for ₹${prod.price}`}
                     >
                       ₹{prod.price}
                     </button>
@@ -368,12 +409,13 @@ function BrandMultiSelect({ options, selected, onChange }) {
 
   return (
     <div className="filter-field brand-multi" ref={rootRef}>
-      <span>Brand</span>
+      <span id="brand-filter-label">Brand</span>
       <button
         type="button"
         className={"brand-multi-trigger" + (open ? " open" : "")}
         aria-expanded={open}
         aria-haspopup="listbox"
+        aria-labelledby="brand-filter-label"
         onClick={() => setOpen((v) => !v)}
       >
         <span className="brand-multi-label">{label}</span>
@@ -412,9 +454,34 @@ function BrandMultiSelect({ options, selected, onChange }) {
   );
 }
 
+function QtyStepper({ value, onChange, label }) {
+  return (
+    <div className="qty-stepper">
+      <button
+        type="button"
+        className="btn ghost small"
+        aria-label={`Decrease ${label}`}
+        onClick={() => onChange(Math.max(1, value - 1))}
+      >
+        −
+      </button>
+      <span aria-live="polite">{value}</span>
+      <button
+        type="button"
+        className="btn ghost small"
+        aria-label={`Increase ${label}`}
+        onClick={() => onChange(value + 1)}
+      >
+        +
+      </button>
+    </div>
+  );
+}
+
 export default function Home() {
   const [areaQuery, setAreaQuery] = useState("");
   const [places, setPlaces] = useState([]);
+  const [placeIndex, setPlaceIndex] = useState(-1);
   const [location, setLocation] = useState(null);
   const [productQuery, setProductQuery] = useState("");
   const [results, setResults] = useState(null);
@@ -425,12 +492,16 @@ export default function Home() {
   const [platformLoading, setPlatformLoading] = useState({});
   const [list, setList] = useState([]);
   const [history, setHistory] = useState([]);
-  const [savedLists, setSavedLists] = useState([]);
+  const [recentBaskets, setRecentBaskets] = useState([]);
   const [listName, setListName] = useState("");
+  const [openBasketName, setOpenBasketName] = useState("");
+  const [openingBasket, setOpeningBasket] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [pinNote, setPinNote] = useState("");
-  const [sortBy, setSortBy] = useState("price_asc");
+  const [auth, setAuth] = useState({ swiggy: false, zepto: false });
+  const [sortBy, setSortBy] = useState("match");
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [filters, setFilters] = useState({
     inStock: false,
     hasDiscount: false,
@@ -450,7 +521,7 @@ export default function Home() {
       const loc = JSON.parse(localStorage.getItem(LOC_KEY) || "null");
       const items = JSON.parse(localStorage.getItem(LIST_KEY) || "[]");
       const hist = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
-      setSavedLists(loadSavedLists());
+      setRecentBaskets(loadRecentBaskets());
       if (loc) {
         setLocation(loc);
         setAreaQuery(loc.label?.split(",").slice(0, 2).join(",") || "");
@@ -481,12 +552,23 @@ export default function Home() {
         .catch(() => setError("Could not load shared basket."))
         .finally(() => window.history.replaceState({}, "", "/"));
     }
+    fetch("/api/auth/status")
+      .then((r) => r.json())
+      .then((d) =>
+        setAuth({ swiggy: !!d?.swiggy, zepto: !!d?.zepto })
+      )
+      .catch(() => {});
+
     if (params.get("connected")) {
       showToast(
         params.get("connected") === "swiggy"
           ? "Swiggy signed in"
           : "Zepto signed in"
       );
+      setAuth((prev) => ({
+        ...prev,
+        [params.get("connected") === "swiggy" ? "swiggy" : "zepto"]: true,
+      }));
       window.history.replaceState({}, "", "/");
     }
     if (params.get("auth_error")) {
@@ -511,9 +593,6 @@ export default function Home() {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(0, 40)));
   }, [history]);
 
-  useEffect(() => {
-    persistSavedLists(savedLists);
-  }, [savedLists]);
 
   const brandOptions = useMemo(() => {
     if (multiResults?.length) {
@@ -557,6 +636,7 @@ export default function Home() {
       if (seq !== suggestSeq.current) return;
       if (!res.ok) throw new Error(data.error || "Could not find that area");
       setPlaces(data.places || []);
+      setPlaceIndex(-1);
       if (!data.places?.length && data.warning) setError(data.warning);
     } catch (e) {
       if (seq === suggestSeq.current) setError(e.message);
@@ -574,6 +654,7 @@ export default function Home() {
 
   async function pickPlace(place) {
     setPlaces([]);
+    setPlaceIndex(-1);
     setError("");
     if (place.lat != null && place.lng != null) {
       setLocation(place);
@@ -601,14 +682,68 @@ export default function Home() {
     }
   }
 
+  function useMyLocation() {
+    if (!navigator.geolocation) {
+      setError("This browser cannot share your location.");
+      return;
+    }
+    setLoadingGeo(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const res = await fetch(
+            `/api/geocode?mode=reverse&lat=${pos.coords.latitude}&lng=${pos.coords.longitude}`
+          );
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Could not resolve location");
+          const full = data.places?.[0];
+          if (!full) throw new Error("Could not resolve location");
+          setLocation(full);
+          setAreaQuery(full.label.split(",").slice(0, 2).join(","));
+          showToast("Delivery area set from your location");
+        } catch (e) {
+          setError(e.message);
+        } finally {
+          setLoadingGeo(false);
+        }
+      },
+      () => {
+        setLoadingGeo(false);
+        setError("Location permission was denied. Type an area instead.");
+      }
+    );
+  }
+
+  function onAreaKey(e) {
+    if (!places.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setPlaceIndex((i) => (i + 1) % places.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setPlaceIndex((i) => (i <= 0 ? places.length - 1 : i - 1));
+    } else if (e.key === "Enter" && placeIndex >= 0) {
+      e.preventDefault();
+      pickPlace(places[placeIndex]);
+    } else if (e.key === "Escape") {
+      setPlaces([]);
+      setPlaceIndex(-1);
+    }
+  }
+
   function recordHistory(query, platformResults) {
     const stamp = Date.now();
     const entries = [];
     for (const p of PLATFORMS) {
-      const products = platformResults?.[p.id]?.products || [];
+      const products = applySortFilter(
+        platformResults?.[p.id]?.products || [],
+        "match",
+        { inStock: false, hasDiscount: false, brands: [], maxPrice: "" },
+        query
+      );
       const priced = products.filter((x) => x.price != null);
       if (!priced.length) continue;
-      const best = priced.reduce((a, b) => (a.price <= b.price ? a : b));
+      const best = priced[0];
       entries.push({
         ts: stamp,
         query,
@@ -665,7 +800,7 @@ export default function Home() {
           }));
           if (block.meta?.addressCreated) {
             setPinNote(
-              `Instamart is using a new delivery pin saved as ${block.meta.addressLabel || "Compari5"}.`
+              "Instamart saved a delivery pin for this area so prices can load."
             );
           }
         } catch (e) {
@@ -786,22 +921,6 @@ export default function Home() {
     showToast("Added to basket");
   }
 
-  function addBestFromFiltered(filtered, query) {
-    if (!filtered) return;
-    let best = null;
-    for (const p of PLATFORMS) {
-      for (const prod of filtered[p.id]?.products || []) {
-        if (prod.price == null) continue;
-        if (!best || prod.price < best.price) best = prod;
-      }
-    }
-    if (!best) {
-      setError("None of these results have a price yet.");
-      return;
-    }
-    addItem(best, query);
-  }
-
   function buildBestBasket() {
     if (!list.length) return;
     const byQuery = new Map();
@@ -826,8 +945,15 @@ export default function Home() {
     setList((prev) => prev.filter((x) => x.key !== key));
   }
 
+  function clearBasket() {
+    if (!list.length) return;
+    if (!window.confirm("Clear every item from this basket?")) return;
+    setList([]);
+    showToast("Basket cleared");
+  }
+
   function clearFilters() {
-    setSortBy("price_asc");
+    setSortBy("match");
     setFilters({
       inStock: false,
       hasDiscount: false,
@@ -841,7 +967,7 @@ export default function Home() {
     filters.hasDiscount ||
     (filters.brands?.length || 0) > 0 ||
     filters.maxPrice !== "" ||
-    sortBy !== "price_asc";
+    sortBy !== "match";
 
   async function shareBasketText() {
     if (!list.length) return;
@@ -851,7 +977,7 @@ export default function Home() {
       "",
       ...list.map(
         (i) =>
-          `• ${i.name} ×${i.qty} · ${i.platform} · ₹${Math.round(i.price * i.qty)}`
+          `• ${i.name} ×${i.qty} · ${platformLabel(i.platform)} · ₹${Math.round(i.price * i.qty)}`
       ),
       "",
       ...PLATFORMS.map((p) => {
@@ -890,33 +1016,116 @@ export default function Home() {
     }
   }
 
-  function handleSaveList() {
-    if (!list.length) return;
-    const name = listName.trim() || `List ${new Date().toLocaleDateString("en-IN")}`;
-    setSavedLists((prev) =>
-      saveNamedList(prev, { name, items: list, location })
-    );
-    setListName("");
-    showToast("List saved");
-  }
-
-  function handleLoadList(id) {
-    const found = savedLists.find((l) => l.id === id);
-    if (!found) return;
-    if (list.length && !window.confirm("Replace your current basket?")) return;
-    setList(found.items || []);
-    if (found.location?.lat != null) {
-      setLocation(found.location);
-      setAreaQuery(
-        found.location.label?.split(",").slice(0, 2).join(",") || ""
-      );
+  async function refreshBasketSkus(items, loc) {
+    if (!loc?.lat || !loc?.lng) return items;
+    const groups = new Map();
+    for (const item of items) {
+      const query = String(item.query || item.name || "").trim();
+      if (query.length < 2 || !item.platform) continue;
+      const key = `${item.platform}::${query.toLowerCase()}`;
+      if (!groups.has(key)) {
+        groups.set(key, { platform: item.platform, query });
+      }
     }
-    showToast(`Loaded “${found.name}”`);
+
+    const found = new Map();
+    await Promise.all(
+      [...groups.values()].map(async ({ platform, query }) => {
+        const params = new URLSearchParams({
+          q: query,
+          lat: String(loc.lat),
+          lng: String(loc.lng),
+          label: loc.label || "",
+          platform,
+        });
+        if (loc.city) params.set("city", loc.city);
+        if (loc.postalCode) params.set("postalCode", loc.postalCode);
+        if (loc.locality) params.set("locality", loc.locality);
+        try {
+          const res = await fetch(`/api/search?${params}`);
+          const data = await res.json();
+          const products = data.results?.[platform]?.products || [];
+          for (const product of products) {
+            found.set(`${platform}:${product.id}`, product);
+          }
+        } catch {
+          // Keep the last saved price when a store refresh fails.
+        }
+      })
+    );
+
+    return items.map((item) => {
+      const fresh = found.get(`${item.platform}:${item.id}`);
+      if (!fresh) return { ...item, unavailable: true };
+      return {
+        ...item,
+        price: fresh.price,
+        mrp: fresh.mrp,
+        eta: fresh.eta,
+        unavailable: false,
+      };
+    });
   }
 
-  function handleDeleteList(id) {
-    setSavedLists((prev) => deleteSavedList(prev, id));
-    showToast("Saved list removed");
+  async function handleSaveList() {
+    if (!list.length) return;
+    const name = listName.trim();
+    if (name.length < 2) {
+      setError("Give this basket a name with at least 2 characters.");
+      return;
+    }
+    try {
+      const res = await fetch("/api/baskets", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name, items: list, location }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not save this basket.");
+      setRecentBaskets((prev) => rememberRecentBasket(prev, data.name));
+      setListName("");
+      showToast(`Saved “${data.name}”`);
+    } catch (e) {
+      setError(e.message || "Could not save this basket.");
+    }
+  }
+
+  async function openBasketByName(name) {
+    const trimmed = String(name || "").trim();
+    if (trimmed.length < 2) {
+      setError("Enter a saved basket name.");
+      return;
+    }
+    if (list.length && !window.confirm("Replace your current basket?")) return;
+    setOpeningBasket(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/baskets?name=${encodeURIComponent(trimmed)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Basket not found");
+      const loc = data.location?.lat != null ? data.location : location;
+      if (data.location?.lat != null) {
+        setLocation(data.location);
+        setAreaQuery(
+          data.location.label?.split(",").slice(0, 2).join(",") || ""
+        );
+      }
+      setList(data.items || []);
+      const refreshed = await refreshBasketSkus(data.items || [], loc);
+      setList(refreshed);
+      setRecentBaskets((prev) => rememberRecentBasket(prev, data.name));
+      setOpenBasketName("");
+      showToast(`Opened “${data.name}” with fresh prices`);
+    } catch (e) {
+      setError(e.message || "Could not open that basket.");
+    } finally {
+      setOpeningBasket(false);
+    }
+  }
+
+  function handleDeleteList(name) {
+    setRecentBaskets((prev) => forgetRecentBasket(prev, name));
+    showToast("Removed from recent baskets");
   }
 
   const totals = useMemo(() => {
@@ -962,18 +1171,11 @@ export default function Home() {
     [results, sortBy, filters, productQuery]
   );
 
-  const singleInsight = useMemo(
-    () => insightFromFiltered(filteredResults),
-    [filteredResults]
-  );
-
   const singleMatchGroups = useMemo(() => {
     if (!filteredResults) return [];
     const all = PLATFORMS.flatMap((p) => filteredResults[p.id]?.products || []);
-    return buildMatchGroups(all, PLATFORM_IDS);
-  }, [filteredResults]);
-
-  const globalCheapest = singleInsight?.best?.floor ?? null;
+    return rankMatchGroups(buildMatchGroups(all, PLATFORM_IDS), productQuery.trim());
+  }, [filteredResults, productQuery]);
 
   const filteredMulti = useMemo(() => {
     if (!multiResults) return null;
@@ -984,16 +1186,17 @@ export default function Home() {
         filters,
         block.query
       );
-      const insight = insightFromFiltered(filtered);
       const all = filtered
         ? PLATFORMS.flatMap((p) => filtered[p.id]?.products || [])
         : [];
+      const groups = rankMatchGroups(
+        buildMatchGroups(all, PLATFORM_IDS),
+        block.query
+      );
       return {
         ...block,
         filtered,
-        insight,
-        groups: buildMatchGroups(all, PLATFORM_IDS),
-        globalCheapest: insight?.best?.floor ?? null,
+        groups,
         category: inferProductCategory(block.query),
       };
     });
@@ -1013,8 +1216,34 @@ export default function Home() {
     return history.filter((h) => h.query.toLowerCase() === q).slice(0, 6);
   }, [history, productQuery]);
 
+  const recentQueries = useMemo(() => {
+    const seen = new Set();
+    const out = [];
+    for (const h of history) {
+      const q = String(h.query || "").trim();
+      if (!q || seen.has(q.toLowerCase())) continue;
+      seen.add(q.toLowerCase());
+      out.push(q);
+      if (out.length >= 6) break;
+    }
+    return out;
+  }, [history]);
+
+  const compareHint = !location
+    ? "Set a delivery area first."
+    : productQuery.trim().length < 2
+      ? "Type at least 2 characters to compare."
+      : "";
+
+  const emptyCopy = !location
+    ? "Choose a delivery area, then search for a product."
+    : "Search for a product to compare live prices.";
+
   return (
-    <main className="app">
+    <main className="app" id="main">
+      <a className="skip-link" href="#search-products">
+        Skip to search
+      </a>
       <header className="hero">
         <p className="eyebrow">India quick commerce</p>
         <h1 className="brand">
@@ -1022,31 +1251,21 @@ export default function Home() {
         </h1>
         <p className="tagline">
           Live prices from Blinkit, Instamart, Zepto, BigBasket, and Flipkart
-          Minutes. Pick an area, search one item or a whole list, and see who
-          wins.
+          Minutes. Pick an area, search one item or a whole list, and compare
+          pack prices.
         </p>
       </header>
 
       <section className="panel control-panel">
-        <div className="auth-row" aria-label="Stores">
-          {PLATFORMS.map((p) => (
-            <div className="auth-card" key={p.id}>
-              <header>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img className="plat-logo" src={p.logo} alt="" />
-                {p.label}
-              </header>
-            </div>
-          ))}
-        </div>
-
         <div className="control-grid">
           <div className="field address-field">
-            <label>Delivery area</label>
+            <label htmlFor="delivery-area">Delivery area</label>
             <div className="input-shell">
               <input
+                id="delivery-area"
                 value={areaQuery}
                 onChange={(e) => onAreaInput(e.target.value)}
+                onKeyDown={onAreaKey}
                 onFocus={() => {
                   if (areaQuery.trim().length >= 2 && !places.length) {
                     suggestAreas(areaQuery);
@@ -1055,6 +1274,7 @@ export default function Home() {
                 placeholder="Type an address or neighbourhood"
                 autoComplete="off"
                 aria-autocomplete="list"
+                aria-controls="area-suggestions"
               />
               {loadingGeo ? (
                 <span className="input-shell-status" aria-hidden>
@@ -1062,12 +1282,20 @@ export default function Home() {
                 </span>
               ) : null}
               {!!places.length && (
-                <div className="suggestions address-suggestions" role="listbox">
-                  {places.map((p) => (
+                <div
+                  className="suggestions address-suggestions"
+                  role="listbox"
+                  id="area-suggestions"
+                >
+                  {places.map((p, i) => (
                     <button
                       key={`${p.placeId || p.lat}-${p.label}`}
-                      className="suggestion"
+                      className={
+                        "suggestion" + (i === placeIndex ? " active" : "")
+                      }
                       type="button"
+                      role="option"
+                      aria-selected={i === placeIndex}
                       onClick={() => pickPlace(p)}
                     >
                       <strong>{p.mainText || p.label.split(",")[0]}</strong>
@@ -1080,7 +1308,7 @@ export default function Home() {
                 </div>
               )}
             </div>
-            <div className="field-meta">
+            <div className="field-meta field-meta-row">
               {location ? (
                 <div className="chip location-chip">
                   <span className="chip-dot" />
@@ -1089,33 +1317,79 @@ export default function Home() {
               ) : (
                 <p className="field-hint">Pick a suggestion to set your pin.</p>
               )}
+              <button
+                type="button"
+                className="btn ghost small"
+                onClick={useMyLocation}
+              >
+                Use my location
+              </button>
             </div>
           </div>
 
           <div className="field search-field">
-            <label>Search products</label>
-            <div className="input-shell with-action">
+            <label htmlFor="search-products">Search products</label>
+            <form
+              className="input-shell with-action"
+              onSubmit={(e) => {
+                e.preventDefault();
+                search();
+              }}
+            >
               <input
+                id="search-products"
                 value={productQuery}
                 onChange={(e) => setProductQuery(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && search()}
                 placeholder="amul milk, or milk, bread, eggs"
               />
               <button
                 className="btn"
-                onClick={() => search()}
+                type="submit"
                 disabled={loadingSearch || productQuery.length < 2 || !location}
               >
                 {loadingSearch ? "Comparing..." : "Compare"}
               </button>
-            </div>
+            </form>
             <div className="field-meta">
               <p className="field-hint">
-                Use commas to compare several items in one go.
+                {compareHint || "Use commas to compare several items in one go."}
               </p>
             </div>
           </div>
         </div>
+
+        {!!recentQueries.length && (
+          <div className="recent-queries" aria-label="Recent searches">
+            {recentQueries.map((q) => (
+              <button
+                key={q}
+                type="button"
+                className="query-chip"
+                onClick={() => {
+                  setProductQuery(q);
+                  search(q);
+                }}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {!auth.swiggy || !auth.zepto ? (
+          <div className="auth-row" aria-label="Store sign-in">
+            {!auth.swiggy ? (
+              <a className="auth-link" href="/api/auth/swiggy">
+                Sign in Swiggy
+              </a>
+            ) : null}
+            {!auth.zepto ? (
+              <a className="auth-link" href="/api/auth/zepto">
+                Sign in Zepto
+              </a>
+            ) : null}
+          </div>
+        ) : null}
 
         {pinNote && (
           <div className="note">
@@ -1126,9 +1400,13 @@ export default function Home() {
           </div>
         )}
 
-        {error && <div className="alert">{error}</div>}
+        {error && (
+          <div className="alert" role="alert">
+            {error}
+          </div>
+        )}
         {searchProgress && (
-          <div className="progress-note">
+          <div className="progress-note" aria-live="polite">
             <span className="progress-pulse" />
             {searchProgress}
           </div>
@@ -1141,112 +1419,103 @@ export default function Home() {
             <div>
               <h2 className="section-title">Results</h2>
               <p className="section-sub">
-                Filters apply live. Delivery fees are not included.
+                Delivery fees are not included.
               </p>
             </div>
-            {filteredResults && (
-              <div className="toolbar">
-                <button
-                  className="btn soft small"
-                  onClick={() =>
-                    addBestFromFiltered(filteredResults, productQuery)
-                  }
-                >
-                  Add lowest
-                </button>
-              </div>
-            )}
           </div>
 
           {hasAnyResults && (
-            <div className="filters-bar">
-              <label className="filter-field">
-                <span>Sort</span>
-                <select
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value)}
-                >
-                  {SORT_OPTIONS.map((o) => (
-                    <option key={o.id} value={o.id}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <BrandMultiSelect
-                options={brandOptions}
-                selected={filters.brands || []}
-                onChange={(brands) => setFilters((f) => ({ ...f, brands }))}
-              />
-              <label className="filter-field filter-max">
-                <span>Max ₹</span>
-                <input
-                  type="number"
-                  min={1}
-                  placeholder="Any"
-                  value={filters.maxPrice}
-                  onChange={(e) =>
-                    setFilters((f) => ({ ...f, maxPrice: e.target.value }))
-                  }
+            <>
+              <button
+                type="button"
+                className="btn ghost small filters-toggle"
+                onClick={() => setFiltersOpen((v) => !v)}
+                aria-expanded={filtersOpen}
+              >
+                {filtersOpen ? "Hide filters" : "Filters and sort"}
+              </button>
+              <div
+                className={
+                  "filters-bar" + (filtersOpen ? " open" : " collapsed")
+                }
+              >
+                <label className="filter-field">
+                  <span>Sort</span>
+                  <select
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                  >
+                    {SORT_OPTIONS.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <BrandMultiSelect
+                  options={brandOptions}
+                  selected={filters.brands || []}
+                  onChange={(brands) => setFilters((f) => ({ ...f, brands }))}
                 />
-              </label>
-              <div className="filter-toggles">
-                <label className="check">
+                <label className="filter-field filter-max">
+                  <span>Max ₹</span>
                   <input
-                    type="checkbox"
-                    checked={filters.hasDiscount}
+                    type="number"
+                    min={1}
+                    placeholder="Any"
+                    value={filters.maxPrice}
                     onChange={(e) =>
-                      setFilters((f) => ({
-                        ...f,
-                        hasDiscount: e.target.checked,
-                      }))
+                      setFilters((f) => ({ ...f, maxPrice: e.target.value }))
                     }
                   />
-                  On offer
                 </label>
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={filters.inStock}
-                    onChange={(e) =>
-                      setFilters((f) => ({ ...f, inStock: e.target.checked }))
-                    }
-                  />
-                  In stock
-                </label>
+                <div className="filter-toggles">
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={filters.hasDiscount}
+                      onChange={(e) =>
+                        setFilters((f) => ({
+                          ...f,
+                          hasDiscount: e.target.checked,
+                        }))
+                      }
+                    />
+                    On offer
+                  </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={filters.inStock}
+                      onChange={(e) =>
+                        setFilters((f) => ({ ...f, inStock: e.target.checked }))
+                      }
+                    />
+                    In stock
+                  </label>
+                </div>
+                {filtersActive && (
+                  <button className="btn ghost small" onClick={clearFilters}>
+                    Reset
+                  </button>
+                )}
               </div>
-              {filtersActive && (
-                <button className="btn ghost small" onClick={clearFilters}>
-                  Reset
-                </button>
-              )}
-            </div>
+            </>
           )}
 
           {hasAnyResults && activeCategory ? (
             <div className="category-strip">
-              <span className="category-chip">Category · {activeCategory}</span>
+              <span className="category-chip">Showing {activeCategory}</span>
               <span className="category-note">
-                Hiding close mismatches (e.g. buttermilk when you search butter)
+                Close mismatches are hidden so the comparison stays on the item
+                you searched.
               </span>
             </div>
           ) : null}
 
-          {singleInsight && (
-            <div className="insight-strip">
-              <strong>{singleInsight.best.label}</strong> leads this search at{" "}
-              <strong>₹{singleInsight.best.floor}</strong>
-              {singleInsight.saves > 0
-                ? ` · about ₹${Math.round(singleInsight.saves)} less than the next store`
-                : ""}
-            </div>
-          )}
-
           {!hasAnyResults && !loadingSearch && (
             <div className="empty-panel">
-              <p className="empty">
-                Choose a delivery area, then search for a product.
-              </p>
+              <p className="empty">{emptyCopy}</p>
             </div>
           )}
           {loadingSearch && !hasAnyResults && (
@@ -1257,14 +1526,13 @@ export default function Home() {
 
           {filteredResults && (
             <>
-              <PlatformColumns
-                filtered={filteredResults}
-                globalCheapest={globalCheapest}
-                loadingMap={platformLoading}
-                onAdd={(prod) => addItem(prod, productQuery)}
-              />
               <MatchBoard
                 groups={singleMatchGroups}
+                onAdd={(prod) => addItem(prod, productQuery)}
+              />
+              <PlatformColumns
+                filtered={filteredResults}
+                loadingMap={platformLoading}
                 onAdd={(prod) => addItem(prod, productQuery)}
               />
             </>
@@ -1273,41 +1541,19 @@ export default function Home() {
           {filteredMulti?.map((block) => (
             <div className="multi-block" key={block.query}>
               <div className="multi-head">
-                <div>
-                  <h3 className="multi-title">{block.query}</h3>
-                  {block.insight && (
-                    <p className="multi-insight">
-                      Best: {block.insight.best.label} at ₹
-                      {block.insight.best.floor}
-                      {block.insight.saves > 0
-                        ? `, saves ₹${Math.round(block.insight.saves)}`
-                        : ""}
-                    </p>
-                  )}
-                </div>
-                {block.filtered && (
-                  <button
-                    className="btn soft small"
-                    onClick={() =>
-                      addBestFromFiltered(block.filtered, block.query)
-                    }
-                  >
-                    Add cheapest
-                  </button>
-                )}
+                <h3 className="multi-title">{block.query}</h3>
               </div>
               {block.error && (
                 <p className="err">{friendlyPlatformError(block.error)}</p>
               )}
               {block.filtered && (
                 <>
-                  <PlatformColumns
-                    filtered={block.filtered}
-                    globalCheapest={block.globalCheapest}
-                    onAdd={(prod) => addItem(prod, block.query)}
-                  />
                   <MatchBoard
                     groups={block.groups}
+                    onAdd={(prod) => addItem(prod, block.query)}
+                  />
+                  <PlatformColumns
+                    filtered={block.filtered}
                     onAdd={(prod) => addItem(prod, block.query)}
                   />
                 </>
@@ -1321,7 +1567,8 @@ export default function Home() {
               <ul>
                 {queryHistory.map((h, i) => (
                   <li key={`${h.ts}-${h.platform}-${i}`}>
-                    {formatTime(h.ts)} · {h.platform} · ₹{h.price} · {h.name}
+                    {formatTime(h.ts)} · {platformLabel(h.platform)} · ₹
+                    {h.price} · {h.name}
                   </li>
                 ))}
               </ul>
@@ -1329,25 +1576,25 @@ export default function Home() {
           )}
         </section>
 
-        <aside className="list-panel">
+        <aside className="list-panel" id="basket-jump">
           <div className="section-head">
             <div>
               <h2 className="section-title">Basket</h2>
               <p className="section-sub">
-                One column per store with the items you added.
+                Totals use the items you added from each store.
               </p>
             </div>
           </div>
 
           {!list.length && (
             <p className="empty">
-              Add products from results. They’ll show here under each store.
+              Add products from results. They will show here under each store.
             </p>
           )}
 
           {!!list.length && (
             <>
-              <div className="basket-table-wrap">
+              <div className="basket-table-wrap desktop-basket">
                 <table className="basket-table">
                   <thead>
                     <tr>
@@ -1393,16 +1640,13 @@ export default function Home() {
                                       {item.quantity
                                         ? ` · ${item.quantity}`
                                         : ""}
+                                      {item.unavailable ? " · Unavailable" : ""}
                                     </div>
                                     <div className="controls">
-                                      <input
-                                        type="number"
-                                        min={1}
+                                      <QtyStepper
                                         value={item.qty}
-                                        onChange={(e) =>
-                                          updateQty(item.key, e.target.value)
-                                        }
-                                        aria-label="Quantity"
+                                        label={item.name}
+                                        onChange={(n) => updateQty(item.key, n)}
                                       />
                                       <button
                                         className="btn ghost small"
@@ -1428,20 +1672,51 @@ export default function Home() {
                 </table>
               </div>
 
-              {totals.winner && (
-                <div className="basket-winner">
-                  <span>
-                    Cheapest store column:{" "}
-                    <strong>
-                      {PLATFORMS.find((p) => p.id === totals.winner)?.label}
-                    </strong>
-                    {totals.savingsVsWorst > 0
-                      ? `, saves about ₹${Math.round(totals.savingsVsWorst)} vs highest`
-                      : ""}
-                  </span>
-                  <span>₹{Math.round(totals.t[totals.winner])}</span>
-                </div>
-              )}
+              <div className="basket-mobile">
+                {PLATFORMS.filter((p) => totals.counts[p.id] > 0).map((p) => (
+                  <section
+                    className={
+                      "basket-store" +
+                      (totals.winner === p.id ? " col-cheapest" : "")
+                    }
+                    key={p.id}
+                  >
+                    <header>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img className="plat-logo" src={p.logo} alt="" />
+                      <strong>{p.label}</strong>
+                      <span>₹{Math.round(totals.t[p.id])}</span>
+                    </header>
+                    <ul className="basket-col-items">
+                      {list
+                        .filter((i) => i.platform === p.id)
+                        .map((item) => (
+                          <li key={item.key}>
+                            <div className="list-name">{item.name}</div>
+                            <div className="qty">
+                              ₹{item.price}
+                              {item.quantity ? ` · ${item.quantity}` : ""}
+                              {item.unavailable ? " · Unavailable" : ""}
+                            </div>
+                            <div className="controls">
+                              <QtyStepper
+                                value={item.qty}
+                                label={item.name}
+                                onChange={(n) => updateQty(item.key, n)}
+                              />
+                              <button
+                                className="btn ghost small"
+                                onClick={() => removeItem(item.key)}
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                    </ul>
+                  </section>
+                ))}
+              </div>
 
               <div className="basket-actions">
                 <button className="btn soft small" onClick={buildBestBasket}>
@@ -1453,7 +1728,7 @@ export default function Home() {
                 <button className="btn ghost small" onClick={shareBasketText}>
                   Copy text
                 </button>
-                <button className="btn ghost small" onClick={() => setList([])}>
+                <button className="btn ghost small" onClick={clearBasket}>
                   Clear
                 </button>
               </div>
@@ -1464,10 +1739,12 @@ export default function Home() {
             <h4>Named baskets</h4>
             <div className="saved-save-row">
               <input
+                id="basket-name"
                 value={listName}
                 onChange={(e) => setListName(e.target.value)}
                 placeholder="Name this basket"
                 disabled={!list.length}
+                aria-label="Name this basket"
               />
               <button
                 className="btn soft small"
@@ -1477,27 +1754,41 @@ export default function Home() {
                 Save
               </button>
             </div>
-            {!savedLists.length && (
-              <p className="empty tiny">No saved baskets yet.</p>
+            <div className="saved-save-row">
+              <input
+                id="open-basket-name"
+                value={openBasketName}
+                onChange={(e) => setOpenBasketName(e.target.value)}
+                placeholder="Open basket by name"
+                aria-label="Open basket by name"
+              />
+              <button
+                className="btn ghost small"
+                onClick={() => openBasketByName(openBasketName)}
+                disabled={openingBasket}
+              >
+                {openingBasket ? "Opening..." : "Open"}
+              </button>
+            </div>
+            {!recentBaskets.length && (
+              <p className="empty tiny">No recent baskets on this device.</p>
             )}
             <ul className="saved-list">
-              {savedLists.map((l) => (
-                <li key={l.id}>
+              {recentBaskets.map((l) => (
+                <li key={l.name}>
                   <button
                     type="button"
                     className="saved-name"
-                    onClick={() => handleLoadList(l.id)}
+                    onClick={() => openBasketByName(l.name)}
                   >
                     {l.name}
-                    <span>
-                      {l.items?.length || 0} items · {formatTime(l.savedAt)}
-                    </span>
+                    <span>{formatTime(l.savedAt)}</span>
                   </button>
                   <button
                     className="btn ghost small"
-                    onClick={() => handleDeleteList(l.id)}
+                    onClick={() => handleDeleteList(l.name)}
                   >
-                    Delete
+                    Remove
                   </button>
                 </li>
               ))}
@@ -1506,7 +1797,16 @@ export default function Home() {
         </aside>
       </div>
 
-      {toast ? <div className="toast">{toast}</div> : null}
+      {!!list.length && (
+        <a className="basket-fab" href="#basket-jump">
+          Basket · {list.length} · ₹{Math.round(totals.listOffer)}
+        </a>
+      )}
+      {toast ? (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      ) : null}
     </main>
   );
 }
