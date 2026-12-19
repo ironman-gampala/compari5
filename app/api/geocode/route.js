@@ -309,6 +309,57 @@ export async function GET(request) {
   const q = sp.get("q")?.trim();
   const key = getGoogleKey();
 
+  if (mode === "reverse") {
+    const lat = Number(sp.get("lat"));
+    const lng = Number(sp.get("lng"));
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      return NextResponse.json({ error: "lat/lng required" }, { status: 400 });
+    }
+    try {
+      if (key) {
+        const url =
+          "https://maps.googleapis.com/maps/api/geocode/json?" +
+          new URLSearchParams({
+            latlng: `${lat},${lng}`,
+            language: "en",
+            region: "in",
+            key,
+          });
+        const res = await fetch(url, { cache: "no-store" });
+        const data = await res.json();
+        const first = data.results?.[0];
+        if (first) {
+          const parts = parseGeocodeComponents(first.address_components);
+          const place = await withPostalCode({
+            label: first.formatted_address,
+            lat,
+            lng,
+            placeId: first.place_id,
+            source: "google-reverse",
+            ...parts,
+          });
+          return NextResponse.json({ places: [place], provider: "google-reverse" });
+        }
+      }
+      return NextResponse.json({
+        places: [
+          {
+            label: "Current location",
+            lat,
+            lng,
+            source: "browser",
+          },
+        ],
+        provider: "browser",
+      });
+    } catch (err) {
+      return NextResponse.json(
+        { error: err?.message || "Could not resolve current location" },
+        { status: 502 }
+      );
+    }
+  }
+
   if (placeId) {
     if (!key) {
       return NextResponse.json(

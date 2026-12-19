@@ -9,6 +9,7 @@ const nextConfig = {
     "impit-linux-arm64-gnu",
     "impit-win32-x64-msvc",
     "@modelcontextprotocol/sdk",
+    "puppeteer-core",
   ],
 };
 

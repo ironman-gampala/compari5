@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Layout regression checks for Compari5 results UI.
- * Asserts Cheapest chip does not overlap "from ₹" and match board sits below grid.
+ * Asserts store headers stay readable, cards show pack price only, Add/Open stay inside tiles, and the match board sits above the grid.
  */
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
@@ -48,29 +48,31 @@ body { margin: 0; padding: 1.5rem; background: #f3f5f7; font-family: system-ui, 
       <label class="filter-field filter-max"><span>Max ₹</span><input value="40" /></label>
       <label class="check"><input type="checkbox" /> On offer</label>
     </div>
-    <div class="platform-grid" id="grid">
-      ${["Blinkit", "Instamart", "Zepto", "BigBasket", "Minutes"]
-        .map(
-          (name, i) => `
-      <div class="platform${i === 0 ? " platform-cheapest" : ""}">
-        <div class="platform-head">
-          <span class="plat-title"><span class="plat-logo"></span><span class="plat-name">${name}${
-            i === 0 ? '<span class="platform-win-chip">Cheapest</span>' : ""
-          }</span></span>
-          <span class="floor${i === 0 ? " best" : ""}">from ₹${9 + i}</span>
-        </div>
-        <article class="product"><div class="product-body"><div class="name">Sample milk</div><div class="qty">Amul · 500 ml</div><div class="price-row"><div class="price-block"><span class="price">₹${23 + i}</span><span class="save-inline">−₹4</span></div><div class="links"><button class="btn soft small">Add</button><button class="btn ghost small">Open</button></div></div></div></article>
-      </div>`
-        )
-        .join("")}
-    </div>
-    <details class="match-board" id="match">
+    <details class="match-board" id="match" open>
       <summary class="match-summary">
         <span class="match-summary-title">Same item, all stores</span>
         <span class="match-summary-sub">2 matches · name + pack size</span>
       </summary>
       <div class="match-list"><div class="match-row"><div class="match-title">Amul Taaza</div></div></div>
     </details>
+    <div class="platform-grid" id="grid">
+      ${["Blinkit", "Instamart", "Zepto", "BigBasket", "Minutes"]
+        .map(
+          (name, i) => `
+      <div class="platform">
+        <div class="platform-head">
+          <span class="plat-title"><span class="plat-logo"></span><span class="plat-name">${name}</span></span>
+          <span class="floor">4 MINS</span>
+        </div>
+        <div class="platform-status"></div>
+        <div class="product-stack">
+        <article class="product"><div class="product-ph"></div><div class="product-body"><div class="name">${i === 1 ? "Very long product name that wraps onto two lines for alignment" : "Disano Rolled Oats Pure Whole Grain"}</div><div class="qty">Disano · 1 kg</div><div class="price-row"><div class="price-block"><span class="price">₹166</span><span class="mrp">₹330</span><span class="save-inline">−₹164</span></div><div class="links"><button class="btn soft small">Add</button><button class="btn ghost small">Open</button></div></div></div></article>
+        <article class="product"><div class="product-ph"></div><div class="product-body"><div class="name">Yoga Bar Rolled Oats 1 kg Jar | Premium</div><div class="qty">Yoga Bar · 1 kg</div><div class="price-row"><div class="price-block"><span class="price">₹294</span><span class="mrp">₹490</span><span class="save-inline">−₹196</span></div><div class="links"><button class="btn soft small">Add</button><button class="btn ghost small">Open</button></div></div></div></article>
+        </div>
+      </div>`
+        )
+        .join("")}
+    </div>
   </section>
 </main>
 </body>
@@ -112,7 +114,7 @@ const browser = await puppeteer.launch({
 
 const failures = [];
 try {
-  for (const width of [1400, 1100, 760, 390]) {
+  for (const width of [1400, 1100, 760, 601, 390]) {
     const page = await browser.newPage();
     await page.setViewport({ width, height: 900, deviceScaleFactor: 1 });
     await page.goto(url, { waitUntil: "networkidle0" });
@@ -130,14 +132,17 @@ try {
           height: r.height,
         };
       }
-      const chip = document.querySelector(".platform-win-chip");
-      const floor = document.querySelector(".platform-cheapest .floor");
+      const floor = document.querySelector(".platform .floor");
+      const name = document.querySelector(".platform .plat-name");
       const grid = document.querySelector("#grid");
       const match = document.querySelector("#match");
-      const head = document.querySelector(".platform-cheapest .platform-head");
+      const head = document.querySelector(".platform .platform-head");
       return {
-        chip: box(chip),
+        chip: !!document.querySelector(".platform-win-chip"),
+        unit: !!document.querySelector(".unit-inline"),
+        bestMatchText: /best match/i.test(document.body.innerText),
         floor: box(floor),
+        name: box(name),
         head: box(head),
         gridTop: grid?.getBoundingClientRect().top ?? null,
         matchTop: match?.getBoundingClientRect().top ?? null,
@@ -148,11 +153,20 @@ try {
     if (report.absoluteTag) {
       failures.push(`[${width}] legacy .platform-win-tag still present`);
     }
-    if (!report.chip || !report.floor) {
-      failures.push(`[${width}] missing chip or floor`);
-    } else if (overlaps(report.chip, report.floor)) {
+    if (report.chip) {
+      failures.push(`[${width}] Best match chip still present`);
+    }
+    if (report.unit) {
+      failures.push(`[${width}] unit price still present on product card`);
+    }
+    if (report.bestMatchText) {
+      failures.push(`[${width}] Best match copy still present`);
+    }
+    if (!report.floor || !report.name) {
+      failures.push(`[${width}] missing store name or delivery time`);
+    } else if (overlaps(report.name, report.floor)) {
       failures.push(
-        `[${width}] Cheapest chip overlaps from₹ (${JSON.stringify(report.chip)} vs ${JSON.stringify(report.floor)})`
+        `[${width}] store name overlaps delivery time (${JSON.stringify(report.name)} vs ${JSON.stringify(report.floor)})`
       );
     }
     // Save inline must not overlap price
@@ -183,19 +197,44 @@ try {
     void priceOverlap;
     if (
       report.head &&
-      report.chip &&
-      (report.chip.top < report.head.top - 1 ||
-        report.chip.bottom > report.head.bottom + 2)
+      report.floor &&
+      (report.floor.top < report.head.top - 1 ||
+        report.floor.bottom > report.head.bottom + 2)
     ) {
-      // allow small subpixel slack; chip should live inside head
-      failures.push(`[${width}] Cheapest chip escapes platform-head`);
+      failures.push(`[${width}] delivery time escapes platform-head`);
     }
     if (
       report.gridTop != null &&
       report.matchTop != null &&
-      report.matchTop < report.gridTop
+      report.gridTop < report.matchTop
     ) {
-      failures.push(`[${width}] match board appears above platform grid`);
+      failures.push(`[${width}] platform grid appears above match board`);
+    }
+
+    const rowAlign = await page.evaluate(() => {
+      const cols = [...document.querySelectorAll(".platform")];
+      if (cols.length < 2) return { ok: false, reason: "missing columns" };
+      const tops = cols.map((col) =>
+        [...col.querySelectorAll(".product")].map(
+          (el) => Math.round(el.getBoundingClientRect().top)
+        )
+      );
+      const first = tops[0] || [];
+      for (let r = 0; r < first.length; r++) {
+        for (let c = 1; c < tops.length; c++) {
+          if (tops[c][r] == null) continue;
+          if (Math.abs(tops[c][r] - first[r]) > 2) {
+            return {
+              ok: false,
+              reason: `row ${r} col ${c} top ${tops[c][r]} vs ${first[r]}`,
+            };
+          }
+        }
+      }
+      return { ok: true };
+    });
+    if (!rowAlign.ok && width >= 1200) {
+      failures.push(`[${width}] product tiles not aligned: ${rowAlign.reason}`);
     }
 
     // multi-head style toolbar: ensure filter controls don't overflow badly
@@ -206,6 +245,29 @@ try {
     });
     if (filterOverflow && width >= 760) {
       failures.push(`[${width}] filters-bar horizontally overflows`);
+    }
+
+    const clippedButtons = await page.evaluate(() => {
+      const clipped = [];
+      for (const card of document.querySelectorAll(".product")) {
+        const cr = card.getBoundingClientRect();
+        for (const btn of card.querySelectorAll(".links button")) {
+          const br = btn.getBoundingClientRect();
+          const visible =
+            Math.min(br.bottom, cr.bottom) - Math.max(br.top, cr.top);
+          if (visible < br.height - 1 || br.bottom > cr.bottom + 1) {
+            clipped.push(
+              `${btn.textContent.trim()} visible ${Math.round(visible)}/${Math.round(br.height)}`
+            );
+          }
+        }
+      }
+      return clipped;
+    });
+    if (clippedButtons.length) {
+      failures.push(
+        `[${width}] Add/Open clipped: ${clippedButtons.slice(0, 3).join("; ")}`
+      );
     }
 
     await page.close();
@@ -221,4 +283,4 @@ if (failures.length) {
   process.exit(1);
 }
 
-console.log("UI layout checks passed (viewports 1400/1100/760/390).");
+console.log("UI layout checks passed (viewports 1400/1100/760/601/390).");

@@ -16,7 +16,7 @@ const body = Figtree({
 export const metadata = {
   title: "Compari5",
   description:
-    "Compare live grocery prices from Blinkit, Instamart, Zepto, and BigBasket.",
+    "Compare live grocery prices from Blinkit, Instamart, Zepto, BigBasket, and Flipkart Minutes.",
 };
 
 export default function RootLayout({ children }) {
